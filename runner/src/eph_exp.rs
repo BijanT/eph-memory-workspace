@@ -30,6 +30,7 @@ enum Workload {
         executor_mem_gb: u64,
     },
     DuckDB,
+    Idle,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Parametrize)]
@@ -143,7 +144,8 @@ const WORKLOAD_FORMATS: &str = "  alloc_data:<size_gb>\n  \
     multi_alloc:<size_gb>:<procs>\n  \
     spark:<scale_factor>:<executor_mem_gb>\n  \
     libephmem_test:<size_gb>:<wait_time>\n  \
-    duckdb";
+    duckdb\n  \
+    idle";
 fn parse_workloads(s: &str) -> Result<Workload, String> {
     let mut split = s.split(':');
     let workload_name = split.next().unwrap_or("");
@@ -197,6 +199,10 @@ fn parse_workloads(s: &str) -> Result<Workload, String> {
         "duckdb" => {
             expect(0)?;
             Ok(Workload::DuckDB)
+        }
+        "idle" => {
+            expect(0)?;
+            Ok(Workload::Idle)
         }
         _ => Err(format!(
             "unknown workload '{}'. Expected one of:\n{}",
@@ -640,6 +646,7 @@ where
         Workload::Spark { .. } => "TODO",
         Workload::LibEphMemTest { .. } => "libephmem_test",
         Workload::DuckDB => "benchmark_runne",
+        Workload::Idle => "sleep",
     };
     if proc_name.len() > 15 {
         return Err(ScailError::new(ScailErrorType::InvalidValueError {
@@ -820,6 +827,7 @@ fn start_vm_workload(vm_info: &VmInfo) -> Result<spurs::SshSpawnHandle, ScailErr
                 queries
             )
         }
+        Workload::Idle => cmd!("{}{} sleep 1", delay, vm_info.cmd_prefix).use_bash(),
     };
 
     vm_info.shell.spawn(cmd).map_err(|e| e.into())
