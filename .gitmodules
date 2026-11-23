@@ -14,3 +14,6 @@
 [submodule "workloads/duckdb"]
 	path = workloads/duckdb
 	url = https://github.com/duckdb/duckdb.git
+[submodule "workloads/rocksdb"]
+	path = workloads/rocksdb
+	url = https://github.com/meta/rocksdb.git
