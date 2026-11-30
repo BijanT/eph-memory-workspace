@@ -55,6 +55,8 @@ static const char *EphemeralFuncStrings[] = {
 
 struct libephmem_file {
 	int fd;
+	std::atomic<bool> revoked;
+	libephmem_file(int fd) : fd(fd), revoked(false) {}
 	~libephmem_file() { close(fd); }
 };
 
@@ -568,6 +570,13 @@ int libephmem_attempt(struct libephmem_handle *handle, libephmem_attempt_fn fn,
 		fprintf(stderr, "libephmem_attempt: Already in attempt context\n");
 		return -1;
 	}
+	if (handle->file->revoked.load(std::memory_order_relaxed)) {
+		/*
+		 * The ephemeral memory has been revoked. No need to print to
+		 * stderr, since this is not out of the ordinary.
+		 */
+		return 1;
+	}
 
 	using_pkeys = libephmem_using_pkey();
 	if (using_pkeys) {
@@ -595,6 +604,7 @@ int libephmem_attempt(struct libephmem_handle *handle, libephmem_attempt_fn fn,
 
 	/* The attempt failed */
 	cur_attempt_context.in_attempt = 0;
+	handle->file->revoked.store(true, std::memory_order_relaxed);
 	if (using_pkeys) {
 		if (pkey_set(ephmem_pkey, PKEY_DISABLE_ACCESS) == -1) {
 			perror("Failed to disable access to ephemeral memory");
