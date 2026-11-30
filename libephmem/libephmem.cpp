@@ -29,10 +29,12 @@ static const char *EPHMFS_DIR_ENV_VAR = "EPHMFS_DIR";
 static const char *EPHEMERALD_SOCK_ENV_VAR = "EPHEMERALD_PATH";
 static std::string libephmfs_ephmfs_dir = "/mnt/ephmfs";
 static std::string libephmfs_ephemerald_sock = "/run/ephemerald.sock";
-static std::atomic<libephmem_callback_fn> libephmem_callback{nullptr};
+static libephmem_callback_fn libephmem_callback = nullptr;
+static void * libephmem_callback_arg = nullptr;
 static int ephemerald_sock_fd = -1;
 static int ephmem_pkey = -1;
 static std::mutex ephmem_mutex;
+static std::mutex callback_mutex;
 static bool libephmem_setup_succeeded = false;
 static size_t libephmem_requested_size = 0;
 
@@ -230,10 +232,10 @@ static void libephmem_handle_message(std::string msg) {
 		fprintf(stderr, "Invalid message from ephemerald: unexpected function value %s\n",
 			func_it->get<std::string>().c_str());
 	} else {
-		// Valid grant message from ephemerald. Pass it on via the callback
-		auto callback = libephmem_callback.load(std::memory_order_acquire);
-		if (callback) {
-			callback(size_it->get<size_t>());
+		// Valid grant message from ephemerald. Pass it on via the callback.
+		std::lock_guard<std::mutex> lock(callback_mutex);
+		if (libephmem_callback != nullptr) {
+			libephmem_callback(libephmem_callback_arg, size_it->get<size_t>());
 		} else {
 			fprintf(stderr, "libephmem_read_thread: No callback registered for grant message\n");
 		}
@@ -331,8 +333,12 @@ cleanup:
 	}
 }
 
-void libephmem_register_callback(libephmem_callback_fn callback) {
-	libephmem_callback.store(callback, std::memory_order_release);
+
+void libephmem_register_callback(libephmem_callback_fn callback, void *arg) {
+	std::lock_guard<std::mutex> cb_lock(callback_mutex);
+	std::lock_guard<std::mutex> lock(ephmem_mutex);
+	libephmem_callback = callback;
+	libephmem_callback_arg = arg;
 }
 
 static int libephmem_change_request(size_t amount, bool increase) {
@@ -345,10 +351,6 @@ static int libephmem_change_request(size_t amount, bool increase) {
 	else
 		func_name = "libephmem_release";
 
-	if (libephmem_callback.load(std::memory_order_acquire) == nullptr) {
-		fprintf(stderr, "%s: No callback registered\n", func_name);
-		return -EINVAL;
-	}
 	if (!libephmem_setup_succeeded) {
 		fprintf(stderr, "%s: Initialization failed\n", func_name);
 		return -EINVAL;
@@ -364,6 +366,12 @@ static int libephmem_change_request(size_t amount, bool increase) {
 	amount = (amount + granularity_mask) & ~granularity_mask;
 
 	std::lock_guard<std::mutex> lock(ephmem_mutex);
+	// Check under ephmem_mutex, not callback_mutex, so this can be called
+	// from within the callback.
+	if (libephmem_callback == nullptr) {
+		fprintf(stderr, "%s: No callback registered\n", func_name);
+		return -EINVAL;
+	}
 	if (ephemerald_sock_fd == -1) {
 		fprintf(stderr, "%s: Not connected to ephemerald\n", func_name);
 		return -ENOTCONN;

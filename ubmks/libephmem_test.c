@@ -4,8 +4,6 @@
 #include <unistd.h>
 #include <libephmem.h>
 
-static atomic_size_t eph_mem_granted = 0;
-
 void fill_eph_mem(void *ptr, size_t size, void *) {
     int *int_ptr = (int *)ptr;
     size_t num_ints = size / sizeof(int);
@@ -26,15 +24,17 @@ void eph_sum(void *ptr, size_t size, void *arg) {
     }
 }
 
-void eph_mem_granted_callback(size_t size) {
-    atomic_fetch_add(&eph_mem_granted, size);
+void eph_mem_granted_callback(void *arg, size_t size) {
+    atomic_fetch_add((atomic_size_t *)arg, size);
 }
 
 int main(int argc, char **argv) {
     size_t request_size = LIBEPHMEM_RESERVATION_GRANULARITY;
     int alloc_size = 256 * 1024 * 1024; // 256 MB
     struct libephmem_handle *handle;
+    atomic_size_t eph_mem_granted = 0;
     int ret;
+    int exit_code = 1;
     long sum;
     unsigned int wait_time = 0;
 
@@ -58,11 +58,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    libephmem_register_callback(eph_mem_granted_callback);
+    libephmem_register_callback(eph_mem_granted_callback, &eph_mem_granted);
 
     if (libephmem_request(request_size)) {
         fprintf(stderr, "Failed to request ephemeral memory\n");
-        return 1;
+        goto out;
     }
 
     // One second should be plenty of time to be given ephemeral memory.
@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
     sleep(1);
     if (atomic_load(&eph_mem_granted) < request_size) {
         fprintf(stderr, "Failed to reserve ephemeral memory\n");
-        return 1;
+        goto out;
     }
 
     printf("Reserved %zu bytes of ephemeral memory\n", atomic_load(&eph_mem_granted));
@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
     handle = libephmem_alloc(alloc_size);
     if (handle == NULL) {
         fprintf(stderr, "Failed to allocate ephemeral memory\n");
-        return 1;
+        goto out;
     }
 
     printf("Allocated %zu bytes of ephemeral memory\n", libephmem_size(handle));
@@ -87,7 +87,7 @@ int main(int argc, char **argv) {
     ret = libephmem_attempt(handle, fill_eph_mem, NULL);
     if (ret) {
         fprintf(stderr, "Writing to ephemeral memory failed: %d\n", ret);
-        return 1;
+        goto out;
     }
 
     if (wait_time == 0) {
@@ -105,10 +105,16 @@ int main(int argc, char **argv) {
     ret = libephmem_attempt(handle, eph_sum, &sum);
     if (ret) {
         fprintf(stderr, "Reading from ephemeral memory failed: %d\n", ret);
-        return 1;
+        goto out;
     }
     printf("Sum of integers in ephemeral memory: %ld\n", sum);
 
     libephmem_free(handle);
-    return 0;
+    exit_code = 0;
+
+out:
+    // eph_mem_granted lives on this stack frame, so stop grants from
+    // reaching it before returning.
+    libephmem_register_callback(NULL, NULL);
+    return exit_code;
 }

@@ -147,7 +147,7 @@ The main functions in `libephmem` are the following:
 
 | Function | Description |
 | --- | --- |
-| `eph_register_callback(callback(size))` | Register a callback with `libephmem` that is called whenever the orchestrator grants ephemeral memory to the application. The callback is passed the amount of ephemeral memory granted. Subsequent calls replace the previous callback. |
+| `eph_register_callback(callback(arg, size), arg)` | Register a callback with `libephmem` that is called whenever the orchestrator grants ephemeral memory to the application. The callback is passed the amount of ephemeral memory granted, along with the `arg` pointer. Subsequent calls replace the previous callback. |
 | `eph_request(total_size)` | Raise the application's total desired ephemeral memory to `total_size` bytes. Can only be called after a callback is registered with `eph_register_callback()`. `total_size` is rounded up to the addition/revocation granularity (256MB). |
 | `eph_release(total_size)` | Lower the application's requested ephemeral memory size to `total_size` bytes. `total_size` is rounded up to the addition/revocation granularity (256MB). If more than `total_size` bytes of ephemeral memory have been granted, the excess will be returned to the orchestrator. |
 | `eph_alloc(size)` | Allocate `size` bytes from ephemeral memory. Returns a handle to ephemeral memory. |

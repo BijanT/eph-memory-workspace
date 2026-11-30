@@ -29,14 +29,16 @@ struct libephmem_handle;
  */
 size_t libephmem_size(struct libephmem_handle *handle);
 
-typedef void (*libephmem_callback_fn)(size_t size);
+typedef void (*libephmem_callback_fn)(void *arg, size_t size);
 /*
  * Registers a callback function to be called when ephemeral memory is granted.
  * The callback is called in the internal thread that processes granted
  * ephemeral memory from ephemerald and should return relatively quickly.
+ * Calling this function inside of the callback will result in a deadlock.
  * @param callback: A function pointer to the user-provided callback function.
+ * @param arg: A pointer to user-provided data that will be passed to the callback function.
  */
-void libephmem_register_callback(libephmem_callback_fn callback);
+void libephmem_register_callback(libephmem_callback_fn callback, void *arg);
 
 /*
  * Increases the amount of ephemeral memory requested by this process to

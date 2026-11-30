@@ -57,7 +57,7 @@ const unsigned long MAX_EPH_ALLOCS_PER_ITER = 32;
  * libephmem's internal thread, so only record the grant here and let the main
  * loop do the allocation.
  */
-void on_eph_mem_grant(size_t size) {
+void on_eph_mem_grant(void */* arg */, size_t size) {
 	eph_mem_granted_bytes.fetch_add(size);
 }
 
@@ -181,7 +181,7 @@ int main(int argc, char *argv[]) {
 	// Request the ephemeral memory. It is granted asynchronously, so we start
 	// with no ephemeral memory and add blocks as grants arrive.
 	if (eph_target_blocks > 0) {
-		libephmem_register_callback(on_eph_mem_grant);
+		libephmem_register_callback(on_eph_mem_grant, NULL);
 		int ret = libephmem_request(eph_target_blocks * BLOCK_SIZE);
 		if (ret) {
 			std::cerr << "Failed to request ephemeral memory: " << ret << std::endl;
