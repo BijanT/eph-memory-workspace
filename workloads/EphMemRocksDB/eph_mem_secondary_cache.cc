@@ -145,6 +145,7 @@ Status EphMemSecondaryCache::PrepareOptions(const ConfigOptions& co) {
       return Status::InvalidArgument("Failed to create a bin LRU cache");
     }
     segments_[slab_size] = std::vector<std::shared_ptr<EphMemSegment>>();
+    bin_mutexes_[slab_size];  // Default-constructs the bin's mutex
     bin_lru_caches_[slab_size] = bin_cache;
     // Capture a pointer to the counter, since std::map::operator[] is not
     // safe to call concurrently.
@@ -206,10 +207,7 @@ void EphMemSecondaryCache::MaybeGrowBin(size_t slab_size) {
   }
   std::atomic<uint64_t>& evictions = bin_evictions_.at(slab_size);
 
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (available_handles_.empty()) {
-    return;  // Nothing to grow with, so the insert will have to evict
-  }
+  std::lock_guard<std::mutex> bin_lock(bin_mutexes_.at(slab_size));
   auto& segments = segments_.at(slab_size);
   bool has_live_segment = false;
   for (const auto& segment : segments) {
@@ -225,10 +223,21 @@ void EphMemSecondaryCache::MaybeGrowBin(size_t slab_size) {
     return;
   }
 
-  std::shared_ptr<EphMemSegment> new_segment = std::make_shared<EphMemSegment>(
-      std::move(available_handles_.back()), slab_size);
-  available_handles_.pop_back();
-  num_available_handles_.fetch_sub(1, std::memory_order_relaxed);
+  EphMemHandlePtr handle;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (available_handles_.empty()) {
+      return;  // Nothing to grow with, so the insert will have to evict
+    }
+    handle = std::move(available_handles_.back());
+    available_handles_.pop_back();
+    num_available_handles_.fetch_sub(1, std::memory_order_relaxed);
+  }
+
+  // Building the segment's free list is done outside mutex_, so it only
+  // blocks this bin.
+  std::shared_ptr<EphMemSegment> new_segment =
+      std::make_shared<EphMemSegment>(std::move(handle), slab_size);
   evictions.store(0, std::memory_order_relaxed);
   const size_t num_slabs = new_segment->free_slabs.size();
   segments.push_back(new_segment);
@@ -252,8 +261,9 @@ void EphMemSecondaryCache::RemoveRevokedSegment(
   // Remove the segment from the segments_ list. This is safe because the
   // segment is stored in a shared_ptr, so the references to it in
   // EphMemCacheEntry objects will be kept alive.
+  std::mutex& bin_mutex = bin_mutexes_.at(segment->slab_size);
   {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> bin_lock(bin_mutex);
     auto& segments = segments_.at(segment->slab_size);
     auto it = std::find(segments.begin(), segments.end(), segment);
     if (it != segments.end()) {
@@ -285,20 +295,23 @@ void EphMemSecondaryCache::RemoveRevokedSegment(
 
   // Reduce the capacity of the bin cache and dummy lru by the number of
   // slabs in the revoked segment.
-  std::lock_guard<std::mutex> lock(mutex_);
   size_t removed_handle_size = libephmem_size(segment->handle.get());
   // Round down to nearest slab size
   size_t removed_capacity =
       removed_handle_size - removed_handle_size % segment->slab_size;
-  bin_cache->SetCapacity(bin_cache->GetCapacity() - removed_capacity);
+  {
+    std::lock_guard<std::mutex> bin_lock(bin_mutex);
+    bin_cache->SetCapacity(bin_cache->GetCapacity() - removed_capacity);
+  }
   size_t removed_dummy_capacity =
       static_cast<size_t>(removed_handle_size * opts_.dummy_ratio);
+  std::lock_guard<std::mutex> lock(mutex_);
   dummy_lru_->SetCapacity(dummy_lru_->GetCapacity() - removed_dummy_capacity);
 }
 
 bool EphMemSecondaryCache::AllocateSlab(EphMemCacheEntry* entry,
                                         size_t slab_size) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> bin_lock(bin_mutexes_.at(slab_size));
   auto& segments = segments_.at(slab_size);
   for (auto& segment : segments) {
     std::lock_guard<std::mutex> seg_lock(segment->mutex);

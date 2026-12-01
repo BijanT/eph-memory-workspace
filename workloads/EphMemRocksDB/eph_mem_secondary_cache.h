@@ -204,6 +204,16 @@ class EphMemSecondaryCache : public SecondaryCache {
   std::map<size_t, std::atomic<uint64_t>> bin_evictions_;
   // Map from slab size to EphMemSegment structs that have been created.
   std::map<size_t, std::vector<std::shared_ptr<EphMemSegment>>> segments_;
+  // Per-bin mutexes. Each protects segments_[slab_size] and read-modify-write
+  // updates of that bin cache's capacity. Populated in PrepareOptions and
+  // never resized afterwards.
+  std::map<size_t, std::mutex> bin_mutexes_;
+  // Protects available_handles_ and read-modify-write updates of dummy_lru_'s
+  // capacity.
+  // Lock order: a bin mutex may be held while taking mutex_ or an
+  // EphMemSegment::mutex (including indirectly, via del_cb when SetCapacity
+  // evicts entries). Never take a bin mutex while holding mutex_. del_cb and
+  // the bin eviction callback must not take a bin mutex or mutex_.
   std::mutex mutex_;
   Cache::CacheItemHelper dummy_helper_;
   Cache::CacheItemHelper global_cache_helper_;
