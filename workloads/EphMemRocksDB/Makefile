@@ -17,13 +17,31 @@ CHECK_CXXFLAGS = -std=c++20 -fno-rtti \
 
 SOURCES = eph_mem_secondary_cache.cc
 
-.PHONY: check db_bench
+# RocksDB build flavor for db_bench/db_stress. Defaults to a release build for
+# benchmarking; override with e.g. `make db_stress DEBUG_LEVEL=1` to keep
+# asserts for correctness testing. AUTO_CLEAN=1 makes RocksDB clean its object
+# files when the flavor changes, since mixing flavors causes link errors.
+DEBUG_LEVEL ?= 0
+# Flags for RocksDB's make. $(MAKE) must appear directly in each recipe (not via
+# a variable) so -j is passed through. env -u MAKELEVEL makes RocksDB's make
+# run as top level; its AUTO_CLEAN check only runs when MAKELEVEL is 0.
+ROCKSDB_MAKEFLAGS = -C $(ROCKSDB_DIR) ROCKSDB_PLUGINS=ephmem \
+                    DEBUG_LEVEL=$(DEBUG_LEVEL) AUTO_CLEAN=1
+
+.PHONY: check db_bench db_stress tools
 
 # Compile the plugin sources only (no object output, no link).
 check:
 	$(CXX) $(CHECK_CXXFLAGS) -fsyntax-only $(SOURCES)
 
-# Build db_bench with this plugin. Requires $(ROCKSDB_DIR)/plugin/ephmem to
-# point at this directory.
+# The targets below require $(ROCKSDB_DIR)/plugin/ephmem to point at this
+# directory.
+
 db_bench:
-	$(MAKE) -C $(ROCKSDB_DIR) ROCKSDB_PLUGINS=ephmem DEBUG_LEVEL=0 db_bench
+	env -u MAKELEVEL $(MAKE) $(ROCKSDB_MAKEFLAGS) db_bench
+
+db_stress:
+	env -u MAKELEVEL $(MAKE) $(ROCKSDB_MAKEFLAGS) db_stress
+
+tools:
+	env -u MAKELEVEL $(MAKE) $(ROCKSDB_MAKEFLAGS) db_bench db_stress
