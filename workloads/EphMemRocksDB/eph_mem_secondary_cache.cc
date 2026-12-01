@@ -473,11 +473,98 @@ Status EphMemSecondaryCache::InsertSaved(const Slice& /*key*/,
 }
 
 std::unique_ptr<SecondaryCacheResultHandle> EphMemSecondaryCache::Lookup(
-    const Slice& /*key*/, const Cache::CacheItemHelper* /*helper*/,
-    Cache::CreateContext* /*create_context*/, bool /*wait*/,
-    bool /*advise_erase*/, Statistics* /*stats*/, bool& kept_in_sec_cache) {
+    const Slice& key, const Cache::CacheItemHelper* helper,
+    Cache::CreateContext* create_context, bool /*wait*/, bool advise_erase,
+    Statistics* /*stats*/, bool& kept_in_sec_cache) {
+  assert(helper);
   kept_in_sec_cache = false;
-  return nullptr;
+
+  Cache::Handle* global_handle = global_cache_->Lookup(key);
+  if (global_handle == nullptr) {
+    // Cache miss. Check if there's a dummy hit, to refresh it in the dummy LRU.
+    Cache::Handle* dummy_handle = dummy_lru_->Lookup(key);
+    if (dummy_handle != nullptr) {
+      dummy_lru_->Release(dummy_handle, /*erase_if_last_ref=*/false);
+    }
+    return nullptr;
+  }
+  size_t slab_size = static_cast<size_t>(
+      reinterpret_cast<uintptr_t>(global_cache_->Value(global_handle)));
+
+  // Is the entry in the bin cache?
+  auto& bin_cache = bin_lru_caches_.at(slab_size);
+  Cache::Handle* bin_handle = bin_cache->Lookup(key);
+  if (bin_handle == nullptr) {
+    // The entry was evicted from the bin cache, so remove it from the global
+    // cache as well.
+    global_cache_->Release(global_handle, /*erase_if_last_ref=*/true);
+    return nullptr;
+  }
+  EphMemCacheEntry* entry =
+      static_cast<EphMemCacheEntry*>(bin_cache->Value(bin_handle));
+  if (!entry->ready.load(std::memory_order_seq_cst)) {
+    // If the entry is still being filled, the Insert thread will have a
+    // handle for it, so this will not remove it. If the Insert failed,
+    // we will want to make sure the entry is removed.
+    bool gone = bin_cache->Release(bin_handle, /*erase_if_last_ref=*/true);
+    global_cache_->Release(global_handle, /*erase_if_last_ref=*/gone);
+    return nullptr;
+  }
+
+  // Copy data from ephemeral memory to a local buffer. We can't just call
+  // helper->create_cb() in the attempt context since it allocates data, which
+  // we may not be able to free in the case of a revoke.
+  // TODO: Maybe having thread local buffer instead of allocating would be
+  // faster
+  std::unique_ptr<char[]> buffer(new char[entry->size]);
+  int ret = libephmem_get(entry->segment->handle.get(), buffer.get(),
+                          entry->slab_offset, entry->size);
+  if (ret != 0) {
+    assert(ret != -1);
+    std::shared_ptr<EphMemSegment> segment = entry->segment;
+    bool gone = bin_cache->Release(bin_handle, /*erase_if_last_ref=*/true);
+    global_cache_->Release(global_handle, /*erase_if_last_ref=*/gone);
+    if (ret == 1) {
+      // The segment was revoked
+      RemoveRevokedSegment(segment);
+    }
+    return nullptr;
+  }
+
+  Slice data(buffer.get(), entry->size);
+  Cache::ObjectPtr result_value = nullptr;
+  size_t result_charge = 0;
+  Status s =
+      helper->create_cb(data, /*type=*/kNoCompression, CacheTier::kVolatileTier,
+                        create_context, nullptr, &result_value, &result_charge);
+  if (!s.ok()) {
+    bool gone = bin_cache->Release(bin_handle, /*erase_if_last_ref=*/true);
+    global_cache_->Release(global_handle, /*erase_if_last_ref=*/gone);
+    return nullptr;
+  }
+
+  if (advise_erase) {
+    // The primary cache is going to keep this entry, so we can remove it from
+    // the secondary cache.
+    bool gone = bin_cache->Release(bin_handle, /*erase_if_last_ref=*/true);
+    global_cache_->Release(global_handle, /*erase_if_last_ref=*/gone);
+
+    // But add it to the dummy LRU so it can be readded in the future if needed
+    if (gone) {
+      dummy_lru_->Insert(key, /*obj=*/nullptr, &dummy_helper_, slab_size)
+          .PermitUncheckedError();
+    }
+  } else {
+    if (bin_cache->Release(bin_handle, /*erase_if_last_ref=*/false)) {
+      global_cache_->Release(global_handle, /*erase_if_last_ref=*/true);
+    } else {
+      kept_in_sec_cache = true;
+      global_cache_->Release(global_handle, /*erase_if_last_ref=*/false);
+    }
+  }
+
+  return std::make_unique<EphMemSecondaryCacheResultHandle>(result_value,
+                                                            result_charge);
 }
 
 void EphMemSecondaryCache::Erase(const Slice& /*key*/) {}
