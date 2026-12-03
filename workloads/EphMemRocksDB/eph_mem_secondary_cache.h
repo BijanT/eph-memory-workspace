@@ -3,12 +3,14 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "libephmem.h"
@@ -175,10 +177,14 @@ class EphMemSecondaryCache : public SecondaryCache {
   // handle into a new segment for the bin and raises the bin cache's capacity
   // by the new slabs.
   void MaybeGrowBin(size_t slab_size);
-  // Remove a revoked segment from the list of available segments and erases
-  // any entries associated with that segment. Also lowers the bin cache and
-  // dummy LRU capacity accordingly.
+  // Removes a revoked segment from the list of available segments and queues
+  // it to be cleaned up by the ReclaimThread.
   void RemoveRevokedSegment(std::shared_ptr<EphMemSegment> segment);
+  // The thread that reclaims revoked segments.
+  void ReclaimThread();
+  // Erases entries associated with the segment and lowers the bin cache and
+  // dummy_lru_ capacities accordingly.
+  void ReclaimSegment(const std::shared_ptr<EphMemSegment>& segment);
   // Allocates a slab for entry, copies value into it, and marks the entry
   // ready. Sets *filled to true if the entry is ready to be published.
   // Otherwise, the returned Status is the result of Insert(). Sets *revoked
@@ -233,6 +239,13 @@ class EphMemSecondaryCache : public SecondaryCache {
   std::shared_ptr<Cache> global_cache_;
   // Map from slab size to the bin local LRU cache
   std::map<size_t, std::shared_ptr<Cache>> bin_lru_caches_;
+
+  // Fields used to clean up revoked segments
+  std::mutex reclaim_mutex_;
+  std::condition_variable reclaim_cv_;
+  std::deque<std::shared_ptr<EphMemSegment>> revoked_segments_;
+  bool reclaim_stop_ = false;
+  std::thread reclaim_thread_;
 
   EphMemSecondaryCacheOptions opts_;
 };

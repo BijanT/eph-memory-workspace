@@ -43,6 +43,14 @@ EphMemSecondaryCache::EphMemSecondaryCache() {
 }
 
 EphMemSecondaryCache::~EphMemSecondaryCache() {
+  {
+    std::lock_guard<std::mutex> lock(reclaim_mutex_);
+    reclaim_stop_ = true;
+  }
+  reclaim_cv_.notify_one();
+  if (reclaim_thread_.joinable()) {
+    reclaim_thread_.join();
+  }
   // libephmem threads may outlive the cache, so unregister the callback to
   // avoid use-after-free errors.
   libephmem_release(0);
@@ -183,6 +191,10 @@ Status EphMemSecondaryCache::PrepareOptions(const ConfigOptions& co) {
   libephmem_register_callback(libephmem_callback, this);
   // There's nothing we can do on error, so we ignore the return value.
   libephmem_request(opts_.requested_capacity);
+
+  // Start the thread for reclaiming revoked segments.
+  reclaim_thread_ = std::thread(&EphMemSecondaryCache::ReclaimThread, this);
+
   return SecondaryCache::PrepareOptions(co);
 }
 
@@ -272,40 +284,12 @@ void EphMemSecondaryCache::RemoveRevokedSegment(
     }
   }
 
-  // Remove all keys from the segment. Copy them out of the segment
-  // so we can erase them outside of the mutex
-  std::vector<std::string> keys;
+  // Hand the segment to the reclaim thread.
   {
-    std::lock_guard<std::mutex> seg_lock(segment->mutex);
-    for (std::string& key : segment->slab_keys) {
-      if (!key.empty()) {
-        keys.push_back(std::move(key));
-        key.clear();
-      }
-    }
+    std::lock_guard<std::mutex> lock(reclaim_mutex_);
+    revoked_segments_.push_back(std::move(segment));
   }
-  auto& bin_cache = bin_lru_caches_.at(segment->slab_size);
-  for (const auto& key : keys) {
-    bin_cache->Erase(key);
-    // The eviction callback does not trigger on erase, so remove the entry
-    // from the global cache manually.
-    global_cache_->Erase(key);
-  }
-
-  // Reduce the capacity of the bin cache and dummy lru by the number of
-  // slabs in the revoked segment.
-  size_t removed_handle_size = libephmem_size(segment->handle.get());
-  // Round down to nearest slab size
-  size_t removed_capacity =
-      removed_handle_size - removed_handle_size % segment->slab_size;
-  {
-    std::lock_guard<std::mutex> bin_lock(bin_mutex);
-    bin_cache->SetCapacity(bin_cache->GetCapacity() - removed_capacity);
-  }
-  size_t removed_dummy_capacity =
-      static_cast<size_t>(removed_handle_size * opts_.dummy_ratio);
-  std::lock_guard<std::mutex> lock(mutex_);
-  dummy_lru_->SetCapacity(dummy_lru_->GetCapacity() - removed_dummy_capacity);
+  reclaim_cv_.notify_one();
 }
 
 bool EphMemSecondaryCache::AllocateSlab(EphMemCacheEntry* entry,
@@ -572,6 +556,67 @@ std::unique_ptr<SecondaryCacheResultHandle> EphMemSecondaryCache::Lookup(
 
   return std::make_unique<EphMemSecondaryCacheResultHandle>(result_value,
                                                             result_charge);
+}
+
+void EphMemSecondaryCache::ReclaimSegment(
+    const std::shared_ptr<EphMemSegment>& segment) {
+  // Remove all keys from the segment. Copy them out of the segment
+  // so we can erase them outside of the mutex
+  std::vector<std::string> keys;
+  {
+    std::lock_guard<std::mutex> seg_lock(segment->mutex);
+    for (std::string& key : segment->slab_keys) {
+      if (!key.empty()) {
+        keys.push_back(std::move(key));
+        key.clear();
+      }
+    }
+  }
+  auto& bin_cache = bin_lru_caches_.at(segment->slab_size);
+  for (const auto& key : keys) {
+    bin_cache->Erase(key);
+    // The eviction callback does not trigger on erase, so remove the entry
+    // from the global cache manually.
+    global_cache_->Erase(key);
+  }
+
+  // Reduce the capacity of the bin cache and dummy lru by the number of
+  // slabs in the revoked segment.
+  size_t removed_handle_size = libephmem_size(segment->handle.get());
+  // Round down to nearest slab size
+  size_t removed_capacity =
+      removed_handle_size - removed_handle_size % segment->slab_size;
+  {
+    auto& bin_mutex = bin_mutexes_.at(segment->slab_size);
+    std::lock_guard<std::mutex> bin_lock(bin_mutex);
+    bin_cache->SetCapacity(bin_cache->GetCapacity() - removed_capacity);
+  }
+  size_t removed_dummy_capacity =
+      static_cast<size_t>(removed_handle_size * opts_.dummy_ratio);
+  std::lock_guard<std::mutex> lock(mutex_);
+  dummy_lru_->SetCapacity(dummy_lru_->GetCapacity() - removed_dummy_capacity);
+}
+
+void EphMemSecondaryCache::ReclaimThread() {
+  std::unique_lock<std::mutex> lock(reclaim_mutex_);
+  while (true) {
+    reclaim_cv_.wait(
+        lock, [this] { return reclaim_stop_ || !revoked_segments_.empty(); });
+    if (reclaim_stop_) {
+      // Segments may still be queued, but this object is being destroyed, so
+      // they'll be cleaned up anyway.
+      break;
+    }
+
+    std::shared_ptr<EphMemSegment> segment =
+        std::move(revoked_segments_.front());
+    revoked_segments_.pop_front();
+
+    // Actually reclaiming the segment takes some time, so don't hold the lock
+    lock.unlock();
+    ReclaimSegment(segment);
+    lock.lock();
+  }
 }
 
 void EphMemSecondaryCache::Erase(const Slice& /*key*/) {}
