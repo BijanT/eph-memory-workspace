@@ -615,6 +615,11 @@ void EphMemSecondaryCache::ReclaimThread() {
     // Actually reclaiming the segment takes some time, so don't hold the lock
     lock.unlock();
     ReclaimSegment(segment);
+    // If this is the last reference to segment, it being dropped will free the
+    // ephemeral memory handle, which involves punching a hole in the backing
+    // file and munmaping the memory. Do it here instead of when we have the
+    // lock.
+    segment.reset();
     lock.lock();
   }
 }
