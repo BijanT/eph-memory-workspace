@@ -33,13 +33,16 @@ using EphMemHandlePtr = std::unique_ptr<libephmem_handle, EphMemHandleDeleter>;
 // into slabs for individual cache entries.
 struct EphMemSegment {
   EphMemHandlePtr handle;
-  size_t slab_size;               // The size of each slab in this segment
-  std::deque<size_t> free_slabs;  // Indices of free slabs in this segment
-  std::mutex mutex;               // Mutex to protect the free_slabs deque
+  size_t slab_size;                    // The size of each slab in this segment
+  std::deque<size_t> free_slabs;       // Indices of free slabs in this segment
+  std::vector<std::string> slab_keys;  // The keys of the entries in each slab
+  std::mutex mutex;                    // Protects free_slabs and slab_keys
   std::atomic<bool> revoked;
   EphMemSegment(EphMemHandlePtr _handle, size_t _slab_size)
       : handle(std::move(_handle)), slab_size(_slab_size), revoked(false) {
-    for (size_t i = 0; i < libephmem_size(handle.get()) / slab_size; i++) {
+    size_t slab_count = libephmem_size(handle.get()) / slab_size;
+    slab_keys.resize(slab_count);
+    for (size_t i = 0; i < slab_count; i++) {
       free_slabs.push_back(i);
     }
   }
@@ -180,12 +183,13 @@ class EphMemSecondaryCache : public SecondaryCache {
   // ready. Sets *filled to true if the entry is ready to be published.
   // Otherwise, the returned Status is the result of Insert(). Sets *revoked
   // to true if libephmem_attempt reported that the segment was revoked.
-  Status FillEntry(EphMemCacheEntry* entry, size_t slab_size,
+  Status FillEntry(EphMemCacheEntry* entry, size_t slab_size, const Slice& key,
                    Cache::ObjectPtr value, const Cache::CacheItemHelper* helper,
                    bool* filled, bool* revoked);
   // Assigns a free slab from an existing segment of the bin to entry.
   // Returns false if the bin has no free slabs.
-  bool AllocateSlab(EphMemCacheEntry* entry, size_t slab_size);
+  bool AllocateSlab(EphMemCacheEntry* entry, size_t slab_size,
+                    const Slice& key);
 
   static constexpr size_t kEphFileSize = 16 * 1024 * 1024;  // 16MB
   // Slab sizes for EphMemSegment structs. We should probably do some

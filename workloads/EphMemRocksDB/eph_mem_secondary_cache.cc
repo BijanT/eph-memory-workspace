@@ -124,6 +124,7 @@ Status EphMemSecondaryCache::PrepareOptions(const ConfigOptions& co) {
           std::lock_guard<std::mutex> lock(entry->segment->mutex);
           size_t slab_index = entry->slab_offset / entry->segment->slab_size;
           entry->segment->free_slabs.push_back(slab_index);
+          entry->segment->slab_keys[slab_index].clear();
         }
         delete entry;
       },
@@ -271,21 +272,19 @@ void EphMemSecondaryCache::RemoveRevokedSegment(
     }
   }
 
-  // Find all the keys that use this segment and remove them.
-  auto& bin_cache = bin_lru_caches_.at(segment->slab_size);
+  // Remove all keys from the segment. Copy them out of the segment
+  // so we can erase them outside of the mutex
   std::vector<std::string> keys;
-  bin_cache->ApplyToAllEntries(
-      [&keys, &segment](const Slice& key, Cache::ObjectPtr obj,
-                        size_t /*charge*/,
-                        const Cache::CacheItemHelper* /*helper*/) {
-        EphMemCacheEntry* entry = static_cast<EphMemCacheEntry*>(obj);
-        // Skip entries whose insert are still in progress.
-        if (entry->ready.load(std::memory_order_seq_cst) &&
-            entry->segment == segment) {
-          keys.push_back(key.ToString());
-        }
-      },
-      {});
+  {
+    std::lock_guard<std::mutex> seg_lock(segment->mutex);
+    for (std::string& key : segment->slab_keys) {
+      if (!key.empty()) {
+        keys.push_back(std::move(key));
+        key.clear();
+      }
+    }
+  }
+  auto& bin_cache = bin_lru_caches_.at(segment->slab_size);
   for (const auto& key : keys) {
     bin_cache->Erase(key);
     // The eviction callback does not trigger on erase, so remove the entry
@@ -310,7 +309,8 @@ void EphMemSecondaryCache::RemoveRevokedSegment(
 }
 
 bool EphMemSecondaryCache::AllocateSlab(EphMemCacheEntry* entry,
-                                        size_t slab_size) {
+                                        size_t slab_size, const Slice& key) {
+  std::string key_str = key.ToString();
   std::lock_guard<std::mutex> bin_lock(bin_mutexes_.at(slab_size));
   auto& segments = segments_.at(slab_size);
   for (auto& segment : segments) {
@@ -322,7 +322,13 @@ bool EphMemSecondaryCache::AllocateSlab(EphMemCacheEntry* entry,
       size_t slab_index = segment->free_slabs.back();
       segment->free_slabs.pop_back();
       Status s = entry->AssignSegment(segment, slab_index);
-      assert(s.ok());  // Should never fail because we checked the slab size
+      if (!s.ok()) {
+        // This should never happen because we checked the slab size before
+        // allocating the entry.
+        segment->free_slabs.push_back(slab_index);
+        return false;
+      }
+      segment->slab_keys[slab_index] = std::move(key_str);
       return true;
     }
   }
@@ -332,14 +338,15 @@ bool EphMemSecondaryCache::AllocateSlab(EphMemCacheEntry* entry,
 }
 
 Status EphMemSecondaryCache::FillEntry(EphMemCacheEntry* entry,
-                                       size_t slab_size, Cache::ObjectPtr value,
+                                       size_t slab_size, const Slice& key,
+                                       Cache::ObjectPtr value,
                                        const Cache::CacheItemHelper* helper,
                                        bool* filled, bool* revoked) {
   *filled = false;
   *revoked = false;
 
   // Now, try to allocate a slab of ephemeral memory for the entry.
-  if (!AllocateSlab(entry, slab_size)) {
+  if (!AllocateSlab(entry, slab_size, key)) {
     return Status::OK();
   }
 
@@ -431,7 +438,7 @@ Status EphMemSecondaryCache::Insert(const Slice& key, Cache::ObjectPtr value,
 
   bool filled = false;
   bool revoked = false;
-  s = FillEntry(entry, slab_size, value, helper, &filled, &revoked);
+  s = FillEntry(entry, slab_size, key, value, helper, &filled, &revoked);
   if (filled) {
     // Encode the slab size in the pointer value, since that is the type the
     // cache will accept.
