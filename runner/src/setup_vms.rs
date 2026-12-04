@@ -569,8 +569,8 @@ fn create_ubuntu_img(
     // Create a copy of the base image for this VM
     ushell.run(cmd!("cp {} {}", base_img_path, img_path))?;
 
-    // Increase the size of the image by 64GB
-    ushell.run(cmd!("qemu-img resize {} +64G", img_path))?;
+    // Increase the size of the image by 128GB
+    ushell.run(cmd!("qemu-img resize {} +128G", img_path))?;
 
     // Copy the kernel modules to /lib/modules on the guest
     let kbuild_dir = dir!(guest_kernel_dir, "kbuild");
