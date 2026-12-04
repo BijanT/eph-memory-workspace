@@ -20,6 +20,11 @@ const WORKLOADS_DIR: &str = "workloads";
 const PERF_RECORD_FILE: &str = "/tmp/perf_record.out";
 const STOP_PF_TRACE_FILE: &str = "/tmp/stop_pf_trace";
 const STOP_KVM_PF_TRACE_FILE: &str = "/tmp/stop_kvm_pf_trace";
+const ROCKSDB_DB_DIR: &str = "rocksdb_bench_db";
+const ROCKSDB_SIZE_GB: usize = 32;
+const ROCKSDB_KEY_SIZE: usize = 16;
+const ROCKSDB_VALUE_SIZE: usize = 128;
+const ROCKSDB_NUM_KEYS: usize = (ROCKSDB_SIZE_GB << 30) / (ROCKSDB_KEY_SIZE + ROCKSDB_VALUE_SIZE);
 
 const VM_USERNAME: &str = "ubuntu";
 const LIBVIRT_URI: &str = "qemu:///system";

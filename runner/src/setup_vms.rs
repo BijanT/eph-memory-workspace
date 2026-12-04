@@ -263,6 +263,8 @@ fn install_guest_dependencies(ushell: &SshShell) -> Result<(), ScailError> {
         "asciidoctor",
         "libkeyutils-dev",
         "libiniparser-dev",
+        "libgflags-dev",
+        "libsnappy-dev",
     ];
     ushell.run(cmd!("sudo apt install -y {}", apt_packages.join(" ")))?;
 
@@ -318,10 +320,14 @@ fn clone_research_workspace(ushell: &SshShell, host: bool, cfg: &Config) -> Resu
         "libscail",
         "workloads/spark",
         "workloads/duckdb",
+        "workloads/rocksdb",
     ];
     let user_home = get_user_home_dir(ushell)?;
     let wkspc_dir = dir!(&user_home, crate::WKSPC_DIR);
-    let duckdb_dir = dir!(&wkspc_dir, "workloads", "duckdb");
+    let wklds_dir = dir!(&wkspc_dir, "workloads");
+    let duckdb_dir = dir!(&wklds_dir, "duckdb");
+    let rocksdb_dir = dir!(&wklds_dir, "rocksdb");
+    let rocksdb_ephmem_plugin_dir = dir!(&wklds_dir, "EphMemRocksDB");
     let user = cfg.git_user.unwrap();
     let secret = cfg.secret.unwrap();
     let branch = cfg.wkspc_branch;
@@ -343,8 +349,9 @@ fn clone_research_workspace(ushell: &SshShell, host: bool, cfg: &Config) -> Resu
     ushell.run(cmd!("sudo ldconfig"))?;
     ushell.run(cmd!("make").cwd(dir!(&wkspc_dir, "bpf")))?;
     ushell.run(cmd!("{}/.cargo/bin/cargo build", &user_home).cwd(dir!(&wkspc_dir)))?;
-    // Build DuckDB and generate the TPC-H database for the guests by having it run one TPC-H query.
+    // Build workloads and any datasets they need to run
     if !host {
+        // DuckDB and TPC-H
         ushell.run(
             cmd!("BUILD_BENCHMARK=1 BUILD_TPCH=1 LINK_CORE_EXTENSIONS=1 make -j$(nproc)")
                 .cwd(&duckdb_dir),
@@ -364,6 +371,27 @@ fn clone_research_workspace(ushell: &SshShell, host: bool, cfg: &Config) -> Resu
                 query
             )
             .cwd(&duckdb_dir),
+        )?;
+
+        // RocksDB and its workload generator
+        // The plugin must be symlinked into RocksDB's plugin directory
+        ushell.run(cmd!(
+            "ln -sfn {} {}/plugin/ephmem",
+            &rocksdb_ephmem_plugin_dir,
+            &rocksdb_dir
+        ))?;
+        // We put our own makefile in the plugin directory to build RocksDB
+        ushell.run(cmd!("make -j$(nproc) tools").cwd(&rocksdb_ephmem_plugin_dir))?;
+        ushell.run(
+            cmd!(
+                "./db_bench --benchmarks=fillseq --num={} --key_size={} --value_size={} --db={}/{}",
+                crate::ROCKSDB_NUM_KEYS,
+                crate::ROCKSDB_KEY_SIZE,
+                crate::ROCKSDB_VALUE_SIZE,
+                &user_home,
+                crate::ROCKSDB_DB_DIR
+            )
+            .cwd(&rocksdb_dir),
         )?;
     }
 
